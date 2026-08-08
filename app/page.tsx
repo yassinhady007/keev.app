@@ -2,10 +2,32 @@
 
 import { useState } from "react";
 
+function Row({ label, value }: { label: string; value: string | null }) {
+  return (
+    <div className="flex justify-between gap-3 text-xs">
+      <span className="text-teal/60">{label}</span>
+      <span className="text-teal font-medium text-right">{value ?? "—"}</span>
+    </div>
+  );
+}
+
+type Receipt = {
+  image_url: string;
+  merchant: string | null;
+  item_description: string | null;
+  purchase_date: string | null;
+  amount: number | null;
+  category: string | null;
+  deadline_date: string | null;
+  deadline_source: string | null;
+  confidence: string | null;
+};
+
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<"idle" | "uploading" | "done" | "error">("idle");
-  const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [extractionError, setExtractionError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   async function handleUpload() {
@@ -26,7 +48,8 @@ export default function Home() {
         return;
       }
 
-      setResultUrl(data.receipt.image_url);
+      setReceipt(data.receipt);
+      setExtractionError(data.extractionError ?? null);
       setStatus("done");
     } catch (err) {
       setErrorMsg("Network error — is the server running?");
@@ -59,10 +82,39 @@ export default function Home() {
           {status === "uploading" ? "Uploading..." : "Upload"}
         </button>
 
-        {status === "done" && resultUrl && (
-          <div className="mt-4 text-sm text-teal">
-            <p className="font-semibold mb-2">Uploaded. Consider it Keeved.</p>
-            <img src={resultUrl} alt="Uploaded receipt" className="rounded-lg border border-teal/10" />
+        {status === "done" && receipt && (
+          <div className="mt-4 text-sm text-teal space-y-3">
+            <p className="font-semibold">Uploaded. Consider it Keeved.</p>
+
+            <img
+              src={receipt.image_url}
+              alt="Uploaded receipt"
+              className="rounded-lg border border-teal/10 max-h-48 object-contain w-full"
+            />
+
+            {extractionError && (
+              <p className="text-amber-700 bg-amber-50 rounded-lg p-2 text-xs">
+                Extraction didn't complete ({extractionError}). Receipt was
+                still saved — you can fill details in manually later.
+              </p>
+            )}
+
+            <div className="bg-sageLight rounded-lg p-3 space-y-1">
+              <Row label="Merchant" value={receipt.merchant} />
+              <Row label="Item" value={receipt.item_description} />
+              <Row label="Date" value={receipt.purchase_date} />
+              <Row label="Amount" value={receipt.amount ? `$${receipt.amount}` : null} />
+              <Row label="Category" value={receipt.category} />
+              <Row
+                label="Deadline"
+                value={
+                  receipt.deadline_date
+                    ? `${receipt.deadline_date} (${receipt.deadline_source})`
+                    : "Not stated on receipt"
+                }
+              />
+              <Row label="Confidence" value={receipt.confidence} />
+            </div>
           </div>
         )}
 

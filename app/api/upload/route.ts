@@ -1,10 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseServerClient } from "@/lib/supabase";
+import { extractReceiptData } from "@/lib/claude";
 import { randomUUID } from "crypto";
 
-// This route does ONLY step 1 of the pipeline: get the image safely
-// into storage and create a bare receipts row. AI extraction gets
-// wired in as step 2 — see keev-engineering-breakdown.md section 2.
+// Step 1 (upload/storage) + Step 2 (AI extraction) now both happen here.
+// See keev-engineering-breakdown.md sections 1 and 2 for the design.
+
+const mimeToExt: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/heic": "heic",
+};
+
+// Claude's vision API only accepts these types directly — HEIC (common
+// on iPhone screenshots) isn't one of them. We still let HEIC uploads
+// through so the user isn't blocked, we just skip extraction for them
+// and leave the receipt flagged for manual entry. Converting HEIC to
+// JPEG server-side is a reasonable v2 improvement, not needed for MVP.
+const CLAUDE_SUPPORTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 export async function POST(req: NextRequest) {
   try {
@@ -15,7 +29,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
-    // Basic validation — reject anything that isn't a reasonable image
     const allowedTypes = ["image/jpeg", "image/png", "image/webp", "image/heic"];
     if (!allowedTypes.includes(file.type)) {
       return NextResponse.json({ error: "Unsupported file type" }, { status: 400 });
@@ -27,13 +40,12 @@ export async function POST(req: NextRequest) {
 
     const supabase = getSupabaseServerClient();
 
-    // For this MVP step there's no auth yet, so we use a placeholder user_id.
-    // Once auth is wired in, replace this with the real logged-in user's id.
     const userId = "demo-user";
-    const fileExt = file.name.split(".").pop();
+    const fileExt = mimeToExt[file.type] || "jpg";
     const filePath = `${userId}/${randomUUID()}.${fileExt}`;
 
     const arrayBuffer = await file.arrayBuffer();
+
     const { error: uploadError } = await supabase.storage
       .from("receipts")
       .upload(filePath, arrayBuffer, { contentType: file.type });
@@ -47,13 +59,41 @@ export async function POST(req: NextRequest) {
       .from("receipts")
       .getPublicUrl(filePath);
 
-    // Bare receipt row — merchant/category/deadline all null for now.
-    // Step 2 (AI extraction) fills these in.
+    // --- AI extraction happens here, before we ever write the row ---
+    // If it fails for any reason, we don't want that to break the
+    // upload — the receipt still gets saved, just with blank fields
+    // and a note that it needs manual review.
+    let extracted: Awaited<ReturnType<typeof extractReceiptData>> | null = null;
+    let extractionError: string | null = null;
+
+    if (CLAUDE_SUPPORTED_TYPES.includes(file.type)) {
+      try {
+        const base64Image = Buffer.from(arrayBuffer).toString("base64");
+        extracted = await extractReceiptData(
+          base64Image,
+          file.type as "image/jpeg" | "image/png" | "image/webp"
+        );
+      } catch (err) {
+        console.error("Extraction failed:", err);
+        extractionError = err instanceof Error ? err.message : "Unknown extraction error";
+      }
+    }
+
     const { data: receipt, error: insertError } = await supabase
       .from("receipts")
       .insert({
         user_id: userId,
         image_url: publicUrlData.publicUrl,
+        merchant: extracted?.merchant ?? null,
+        item_description: extracted?.item_description ?? null,
+        purchase_date: extracted?.purchase_date ?? null,
+        amount: extracted?.amount ?? null,
+        category: extracted?.category ?? null,
+        // deadline resolution (DB lookup, fallback search) is step 3 —
+        // for now we only save a deadline if the receipt stated one
+        deadline_date: extracted?.deadline_stated ? extracted?.deadline_date : null,
+        deadline_source: extracted?.deadline_stated ? "stated" : null,
+        confidence: extractionError ? "low" : extracted?.confidence ?? "low",
       })
       .select()
       .single();
@@ -63,7 +103,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Database insert failed" }, { status: 500 });
     }
 
-    return NextResponse.json({ receipt });
+    return NextResponse.json({ receipt, extractionError });
   } catch (err) {
     console.error(err);
     return NextResponse.json({ error: "Unexpected server error" }, { status: 500 });
